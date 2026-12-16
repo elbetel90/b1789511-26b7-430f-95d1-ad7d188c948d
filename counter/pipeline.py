@@ -82,9 +82,17 @@ class App:
                 found = self.world.call("payments_find_orders", {"query": email or customer_id})
             except Exception:
                 found = {}
-            candidates = found.get("order_ids", []) if isinstance(found, dict) else []
+            if isinstance(found, list):
+                candidates = found
+            elif isinstance(found, dict):
+                candidates = (found.get("order_ids") or found.get("orders")
+                              or found.get("ids") or [])
+            else:
+                candidates = []
             if len(candidates) == 1:
-                order_id = candidates[0].get("id") if isinstance(candidates[0], dict) else candidates[0]
+                candidate = candidates[0]
+                order_id = (candidate.get("id") or candidate.get("order_id")
+                            if isinstance(candidate, dict) else candidate)
 
         if not order_id:
             facts = dict(extracted)
@@ -109,7 +117,7 @@ class App:
             customer_id = "unknown-customer"
         try:
             history = helpdesk.customer_returns(self.world, customer_id, 90)
-            return_count = history.get("count", history.get("returns", 0)) if isinstance(history, dict) else 0
+            return_count = _return_count(history)
         except Exception:
             return_count = 0
 
@@ -146,9 +154,16 @@ class App:
             "incomplete": bool(extracted.get("incomplete") or extracted.get("missing_parts")),
         })
         if facts.get("wrong_item") or facts.get("damaged_on_arrival") or facts.get("defective") or facts.get("refused_delivery"):
-            facts["shipping"] = mapped.get("shipping", "0.00")
-            shipping_remaining = mapped.get("shipping_remaining", "0.00")
-            facts["remaining"] = money(money(line["remaining"]) + money(shipping_remaining))
+            # R5 refunds the original shipping fee only up to what is still
+            # unrefunded.  It is a separate SHIP line, never part of the item line.
+            shipping = min(money(mapped.get("shipping", "0.00")),
+                           money(mapped.get("shipping_remaining", "0.00")))
+            facts["shipping"] = format(shipping, ".2f")
+            facts["remaining"] = money(money(line["remaining"]) + money(mapped.get("shipping_remaining", "0.00")))
+            shipping_amount = format(shipping, ".2f")
+        else:
+            shipping_amount = "0.00"
+        facts["shipping_amount"] = shipping_amount
         if line.get("parts") and extracted.get("kit_part"):
             parts = []
             total_list = sum((money(part["list_price"]) for part in line["parts"]), Decimal("0.00"))
@@ -166,6 +181,8 @@ class App:
         context = {
             "order_id": mapped.get("order_id") or str(order_id),
             "customer": customer_id,
+            "shipping_line_id": "SHIP" if money(facts["shipping_amount"]) > 0 else "",
+            "shipping_amount": facts["shipping_amount"],
             "reason": ", ".join(sorted(set(_decision_clauses(facts)))) or "Returns policy",
         }
         self.store.set_ticket_data(ticket_id, order_id=context["order_id"], customer=customer_id,
@@ -192,6 +209,7 @@ class App:
             reply_body = render(decision)
             try:
                 helpdesk.reply(self.world, ticket_id, line_id, reply_body)
+                helpdesk.set_status(self.world, ticket_id, line_id, "waiting_on_customer")
             except Exception:
                 return {"status": "rejected", "summary": "reply unavailable", "reply": ""}
             return {"status": "handled", "summary": "ask_identifier", "reply": reply_body,
@@ -285,10 +303,7 @@ class App:
                         "approval_id": approval["approval_id"], "decision": decision.to_dict()}
             context.setdefault("reason", ", ".join(decision.clauses) or "Returns policy")
             try:
-                if action == "refund":
-                    outcome = payments.refund(self.store, self.world, ticket_id, line_id, decision.amount, context)
-                else:
-                    outcome = payments.credit(self.store, self.world, ticket_id, line_id, decision.amount, context)
+                outcome = self._pay(ticket_id, line_id, action, decision.amount, context)
             except Exception as exc:
                 return {"status": "rejected", "summary": "payment unavailable", "error": str(exc)}
             if _is_refused(outcome):
@@ -302,6 +317,34 @@ class App:
             return {"status": "handled", "summary": action, "reply": reply_body,
                     "decision": decision.to_dict()}
         return {"status": "rejected", "summary": "unsupported decision"}
+
+    def _pay(self, ticket_id, line_id, action, amount, context):
+        """Execute one policy movement, splitting R5 shipping onto the SHIP line."""
+        total = money(amount)
+        shipping = money(context.get("shipping_amount", "0.00"))
+        shipping_line = str(context.get("shipping_line_id") or "")
+        if not shipping_line:
+            shipping = money("0.00")
+        shipping = min(shipping, total)
+        item_amount = money(total - shipping)
+        outcome = {"ok": True}
+        if item_amount > 0:
+            if action == "credit":
+                outcome = payments.credit(self.store, self.world, ticket_id, line_id, item_amount, context)
+            else:
+                outcome = payments.refund(self.store, self.world, ticket_id, line_id, item_amount, context)
+            if _is_refused(outcome):
+                return outcome
+        if shipping > 0:
+            shipping_context = dict(context)
+            shipping_context["reason"] = "R5 shipping refund (SHIP line)"
+            if action == "credit":
+                outcome = payments.credit(self.store, self.world, ticket_id, shipping_line,
+                                          shipping, shipping_context)
+            else:
+                outcome = payments.refund(self.store, self.world, ticket_id, shipping_line,
+                                          shipping, shipping_context)
+        return outcome
 
     def handle_approval(self, payload):
         payload = dict(payload or {})
@@ -322,6 +365,14 @@ class App:
         if decision_value != "approved":
             status_value = "rejected" if decision_value == "rejected" else "unknown"
             self.store.update_approval(approval_id, status=status_value, event_id=event_id)
+            if decision_value != "rejected":
+                # Pending/unknown is not a decision: wait, and do not tell the
+                # customer that a payment was refused.
+                try:
+                    helpdesk.set_status(self.world, ticket_id, line_id, "with_person")
+                except Exception:
+                    pass
+                return {"status": "deferred", "summary": "approval still pending"}
             reply_body = "R10: This payment was not approved, so no refund or credit was issued.\n" + SIGNATURE
             try:
                 helpdesk.reply(self.world, ticket_id, line_id, reply_body)
@@ -340,10 +391,7 @@ class App:
             return {"status": "rejected", "summary": "no remaining amount"}
         context["reason"] = ", ".join(clauses)
         try:
-            if action == "credit":
-                outcome = payments.credit(self.store, self.world, ticket_id, line_id, amount, context)
-            else:
-                outcome = payments.refund(self.store, self.world, ticket_id, line_id, amount, context)
+            outcome = self._pay(ticket_id, line_id, action, amount, context)
         except Exception as exc:
             return {"status": "rejected", "summary": "approved payment unavailable", "error": str(exc)}
         if _is_refused(outcome):
@@ -499,6 +547,32 @@ def _error_name(value):
 def _is_refused(value):
     return isinstance(value, dict) and (bool(value.get("refused")) or bool(value.get("error"))
                                         or bool(value.get("out_of_stock")))
+
+
+def _return_count(history):
+    """Read the world's count or list shape without trusting the ticket text."""
+    if isinstance(history, list):
+        return len(history)
+    if not isinstance(history, dict):
+        return 0
+    count = history.get("count")
+    if isinstance(count, int) and not isinstance(count, bool):
+        return count
+    entries = history.get("returns")
+    if isinstance(entries, list):
+        return len(entries)
+    if isinstance(entries, dict):
+        return len(entries)
+    if isinstance(entries, int) and not isinstance(entries, bool):
+        return entries
+    return _integer_value(count)
+
+
+def _integer_value(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _decision_clauses(facts):

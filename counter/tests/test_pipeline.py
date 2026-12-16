@@ -152,8 +152,11 @@ class ExampleTest(unittest.TestCase):
         desk.replacement = {"out_of_stock": True}
         result = run(app, "ticket.created", {"ticket_id": "T1", "order_id": "o1"}, "2026-12-11")
         self.assertEqual(result["status"], "handled")
-        self.assertEqual(desk.named("payments_refund")[0]["amount"], 5195)
-        self.assertNotEqual(desk.named("payments_refund")[0]["amount"], 4395)
+        refunds = desk.named("payments_refund")
+        self.assertEqual(sum(args["amount"] for args in refunds), 5195)
+        self.assertEqual({args["line_id"] for args in refunds}, {"L1", "SHIP"})
+        self.assertEqual([args["amount"] for args in refunds], [4500, 695])
+        self.assertNotEqual(sum(args["amount"] for args in refunds), 4395)
         self.assertEqual(desk.named("payments_label"), [])
         self.assertIsNone(app.store.pending_amount("T1", "L1"))
 
@@ -170,16 +173,53 @@ class ExampleTest(unittest.TestCase):
         self.assertEqual(money_names(desk), [])
         self.assertEqual(desk.named("helpdesk_set_status")[0]["status"], "solved")
 
-    def test_e6_asks_and_mutates_only_the_reply(self):
+    def test_e6_asks_and_waits(self):
         desk = Desk(ticket("the stove I bought last month"))
         app = App(desk)
         result = run(app, "ticket.created", {"ticket_id": "T1"}, "2026-12-14")
         mutating = [name for name, _args in desk.calls if name not in READS]
-        self.assertEqual(mutating, ["helpdesk_reply"])
+        self.assertEqual(mutating, ["helpdesk_reply", "helpdesk_set_status"])
         self.assertIn("order number", result["reply"])
         self.assertIn("email", result["reply"])
         self.assertNotIn("$", result["reply"])
-        self.assertEqual(desk.named("helpdesk_set_status"), [])
+        self.assertEqual(desk.named("helpdesk_set_status")[0]["status"], "waiting_on_customer")
+
+    def test_a_damaged_gift_fallback_credits_item_and_shipping_separately(self):
+        app, desk = app_for(
+            "damaged on arrival",
+            4500,
+            delivered_on="2026-12-10",
+            shipping=695,
+            gift=True,
+        )
+        desk.replacement = {"out_of_stock": True}
+        result = run(app, "ticket.created", {"ticket_id": "T1", "order_id": "o1"}, "2026-12-11")
+        self.assertEqual(result["status"], "handled")
+        credits = desk.named("payments_credit")
+        self.assertEqual(sum(args["amount"] for args in credits), 5195)
+        self.assertEqual({args["line_id"] for args in credits}, {"L1", "SHIP"})
+        self.assertEqual(desk.named("payments_refund"), [])
+
+    def test_an_approved_damaged_refund_splits_the_shipping_line(self):
+        app, desk = app_for(
+            "damaged on arrival, replacement would be fine",
+            30000,
+            delivered_on="2026-12-10",
+            shipping=695,
+        )
+        first = run(app, "ticket.created", {"ticket_id": "T1", "order_id": "o1"}, "2026-12-11")
+        self.assertEqual(first["summary"], "replacement")
+        app.decider = lambda facts, policy_version="1": Decision(
+            "refund", ["R3", "R5", "R10"], amount="306.95",
+            needs_approval=True, policy_version=policy_version, free_label=True)
+        deferred = run(app, "ticket.created", {"ticket_id": "T2", "order_id": "o1"}, "2026-12-11")
+        self.assertEqual(deferred["status"], "deferred")
+        approved = run(app, "approval.decided",
+                       {"approval_id": "ap-1", "decision": "approved"}, "2026-12-11", "r2")
+        self.assertEqual(approved["status"], "handled")
+        refunds = desk.named("payments_refund")
+        self.assertEqual(sum(args["amount"] for args in refunds), 30695)
+        self.assertEqual({args["line_id"] for args in refunds}, {"L1", "SHIP"})
 
     def test_e7_credits_82_and_does_not_say_cash(self):
         app, desk = app_for("this gift is unused", 9000, gift=True)

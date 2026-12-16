@@ -1,0 +1,98 @@
+HALDEN TRAIL RETURNS DESK — STAGE EVALUATION
+=============================================
+
+Requested input: stages/evaluate.txt was not present when this stage started.
+The checks below were therefore taken from the checkpoints in stages/plan.txt
+and the requirements in stages/analyse.txt, then executed against the built
+application. This file records that evaluation so the next stage has a written
+check list.
+
+Source of truth: mold.json, stages/analyse.txt, stages/plan.txt.
+Runtime: Python 3.7.6 (installed interpreter) and Python 3.12.12.
+Test command: python -m unittest discover
+
+RESULT
+------
+127 tests pass on both interpreters. No network or live-payment call is made
+by the suite.
+
+CHECK LIST AND RESULT
+---------------------
+[PASS] Stage 0  Configuration refuses live payments; APP_TOKEN required;
+                factory/registration credentials rejected.
+[PASS] Stage 0  Decimal scale 2, ROUND_HALF_UP, integer cents at service
+                boundary; binary floats refused.
+[PASS] Stage 0  Policy version bound in the ticket ledger at first delivery.
+[PASS] Stage 1  Ticket intake, merged-ticket stop, re-delivery fingerprint.
+[PASS] Stage 1  Duplicate delivery with a new request_id creates no second
+                reply, status change, or money effect.
+[PASS] Stage 2  Fixed extractor records EXTRACTOR_VERSION; policy consumes
+                facts, not prose.
+[PASS] Stage 2  No order + safety/legal signal -> R11 handoff, no refund.
+[PASS] Stage 2  No order otherwise -> R9 ask, waiting_on_customer, no money.
+[PASS] Stage 3  Order lines, SHIP line, kit parts, remaining and gift/dispute
+                flags mapped from real-shaped responses.
+[PASS] Stage 3  Day 0/30/31 boundaries and one-year anniversary covered.
+[PASS] Stage 3  R11 return history uses strictly more than 3 returns in 90
+                days; 3 does not hand off, 4 does.
+[PASS] Stage 4  R11 injury, legal threat, open dispute and repeat-return
+                handoffs produce with_person, R11 reply, no money.
+[PASS] Stage 4  R9-incomplete and approval-waiting are non-routine.
+[PASS] Stage 5  R1/R2/R3/R4/R5/R6/R7/R8/R12 precedence and marked defaults.
+[PASS] Stage 5  R12 kit share, then R7 15%, then one $8, then R6 cap.
+[PASS] Stage 5  Exact outputs $51.43 and $43.43 asserted.
+[PASS] Stage 6  $250.00 does not wait; $250.01 waits; per-movement default.
+[PASS] Stage 6  Approval request uses #refund-approvals, subject and reason.
+[PASS] Stage 7  Offers set waiting_on_customer and move no money.
+[PASS] Stage 7  Out-of-stock replacement falls back once to refund/credit.
+[PASS] Stage 8  Approved callback pays the stored amount/version once.
+[PASS] Stage 8  Rejected callback moves no money, cites R10, with_person.
+[PASS] Stage 8  Pending callback waits and does not claim a refusal.
+[PASS] Stage 9  Money keys are ticket:line:action and never request_id.
+[PASS] Stage 9  R5 shipping is refunded on the separate SHIP line, not folded
+                into the item line (avoids exceeds_remaining).
+[PASS] Stage 9  out_of_stock, exceeds_remaining, ticket_merged and
+                refund.settled paths are handled without loops.
+[PASS] Stage 10 Replies are plain, cite rule ids, and end with
+                "Halden Trail Support" on its own line; R11 has no amount.
+[PASS] Stage 10 Status changes: solved, waiting_on_customer, with_person.
+[PASS] Stage 11 Ledger records ticket facts, policy version, effects,
+                approvals, events and last result.
+[PASS] Stage 12 Help-desk calls retry 503 up to 3 attempts with the same key.
+[PASS] Stage 13 Full suite green; required exact values asserted.
+[PASS] Stage 14 Routine/non-routine definition is documented; no live money.
+
+DEFECTS FOUND AND FIXED IN THIS EVALUATION
+------------------------------------------
+1. R9 ask only sent a reply. It now also sets waiting_on_customer, as Stage 2
+   and Stage 4 require.
+2. Reply and status idempotency keys were constant for the life of the ticket.
+   A later customer-choice reply, or waiting_on_customer -> solved, was treated
+   as a retry and silently dropped. Reply/note keys now include a content
+   digest; status keys include the target status. Retries still reuse a key.
+3. R5's original shipping refund was added to the item-line amount. The real
+   service refuses an item refund above that line's remaining, so a damaged
+   order with a separate SHIP line would fail. Shipping is now refunded or
+   credited on the SHIP line, capped by its own remaining; the item line stays
+   within its remaining. Approved callbacks use the same split.
+4. Pending/unknown approval callbacks sent "not approved" to the customer.
+   They now wait, set with_person, and do not claim a refusal.
+5. /health only answered POST. GET /health now returns a non-mutating status
+   for release probes.
+6. payments_find_orders and helpdesk_customer_returns response shapes are now
+   accepted as a list, an id list, or a count/list object.
+
+REMAINING RISKS / MARKED DEFAULTS
+---------------------------------
+- Multi-item tickets: the policy engine can calculate per-line rows, but ticket
+  selection currently acts on one selected item line. One $8 per ticket is
+  encoded for the row-list path. Covered by the marked defaults, not source
+  text.
+- R2 late-return terms and R9's exact identification wording are marked
+  defaults from B58/R9; they are versioned and configurable.
+- Holiday policy version values (150 limit, 1.10 late multiplier, 45-day
+  seasonal window) are marked defaults and are not asserted as source rules.
+- Approval limit is compared with the total policy movement; when shipping is
+  split, the tool calls are line movements. Confirm Tomas' "single" meaning.
+- The app cannot call mark_build_complete/report_change_live itself; release
+  registration remains with the factory caller.

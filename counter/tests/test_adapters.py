@@ -52,9 +52,20 @@ class HelpDeskTest(unittest.TestCase):
         world = StatusWorld([200])
         helpdesk.reply(world, "T", "L", "hello")
         helpdesk.set_status(world, "T", "L", "solved")
-        self.assertEqual(world.calls[0][1]["idempotency_key"], "T:L:reply")
-        self.assertEqual(world.calls[1][1]["idempotency_key"], "T:L:status")
+        self.assertTrue(world.calls[0][1]["idempotency_key"].startswith("T:L:reply:"))
+        self.assertTrue(world.calls[1][1]["idempotency_key"].startswith("T:L:status:"))
         self.assertEqual(world.calls[1][1]["status"], "solved")
+
+    def test_a_later_reply_or_status_is_a_new_effect_but_a_retry_is_not(self):
+        world = StatusWorld([200, 200, 200, 200])
+        helpdesk.reply(world, "T", "L", "first")
+        helpdesk.reply(world, "T", "L", "first")
+        helpdesk.reply(world, "T", "L", "second")
+        helpdesk.set_status(world, "T", "L", "waiting_on_customer")
+        keys = [args["idempotency_key"] for _name, args in world.calls]
+        self.assertEqual(keys[0], keys[1])
+        self.assertNotEqual(keys[0], keys[2])
+        self.assertEqual(keys[3], "T:L:status:waiting_on_customer")
 
 
 CONTEXT = {"order_id": "O1", "customer": "cust-1", "reason": "R1, R5"}

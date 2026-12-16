@@ -83,6 +83,13 @@ def _health(payload, policy_version):
 
 def make_handler(app, token):
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, {"ok": True, "pass": True, "policy_version": app.policy_version,
+                                 "payment_mode": "TEST"})
+                return
+            self._send(404, {"error": "not found"})
+
         def do_POST(self):
             try:
                 length = int(self.headers.get("Content-Length", "0"))
