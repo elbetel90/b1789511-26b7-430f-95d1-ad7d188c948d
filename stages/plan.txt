@@ -1,0 +1,349 @@
+HALDEN TRAIL RETURNS DESK — BUILD PLAN
+======================================
+
+Source of truth: mold.json (rules, answers, decisions) and stages/analyse.txt.
+Target: an app that handles ~400 return/refund tickets per week, applies R1–R12,
+makes TEST-MODE-ONLY money calls, and closes routine tickets without a person.
+
+Build in the stages below. Each stage ends with the listed checks before the next begins.
+
+STAGE 0 — PROJECT SETUP AND CONFIGURATION
+-----------------------------------------
+1. Create the application skeleton:
+   - one webhook endpoint for helpdesk ticket deliveries;
+   - one webhook endpoint for approval.decided and refund.settled events;
+   - a health endpoint for release/probing;
+   - a persistent store (database or durable file store) for tickets, decisions,
+     money movements, approvals, and idempotency records.
+2. Add configuration for:
+   - active returns policy text and version;
+   - approval channel (#refund-approvals) and limit (25000 cents);
+   - reply wording and the exact signature "Halden Trail Support";
+   - payment mode. Default and only allowed mode is TEST; refuse startup or refuse
+     money calls if pointed at live payments.
+3. Add Decimal money handling at scale 2, rounding HALF_UP (away from zero).
+   Forbid binary floats for amounts. Store all amounts as integer cents.
+4. Add structured logging and a decision-ledger table/schema.
+5. Resolve source gaps before coding the affected branches:
+   - R2 late-return terms (mold text is duplicated/inconsistent; B58 mentions day 60);
+   - R9 required identification details;
+   - Feb 29 anniversary rollover;
+   - exchange amount requirement.
+   Use ask_person / policy_read, record answers, and encode every unresolved item as a
+   marked, configurable default.
+   Do not infer or invent missing policy terms.
+6. Checkpoint: app starts only in test mode; policy version and defaults are visible in
+   config; ledger schema can record a decision and its rule ids.
+
+STAGE 1 — TICKET INTAKE AND RE-DELIVERY SAFETY
+----------------------------------------------
+1. Implement ticket receipt:
+   - call helpdesk_get_ticket(ticket_id);
+   - capture customer, order id, channel, text, status, reply count, merged-into id;
+   - treat the latest customer message in the context of the ticket's replies/history.
+2. Handle merged tickets: if merged, do not reply and do not create a second effect.
+   Record the merge and stop.
+3. Make delivery idempotent:
+   - derive an effect key from the ticket and action, never from the delivery/request id;
+   - before doing work, look up prior effects for this ticket in the ledger;
+   - if the same ticket/action was already completed, return the prior result and do nothing.
+4. Bind the ticket to the policy version in force at ticket open time. Store that version
+   on the ticket record and every decision/approval correlation record.
+5. Checkpoint: delivering the same ticket twice creates no duplicate reply, status change,
+   or money call.
+
+STAGE 2 — FACT EXTRACTION
+-------------------------
+1. Add a fact extractor (model or fixed classifier). The policy engine consumes only the
+   structured facts; it does not re-read prose. Record the extractor version in the ledger.
+2. Extract and validate at least:
+   - request type: return, refund, store credit, exchange, replacement, missing info,
+     status question, complaint/other;
+   - order id and order-line references;
+   - condition: unused/original, used, worn;
+   - reason: changed mind, wrong item, damaged on arrival, defective in normal use,
+     missing parts, final sale, gift, late return, refused delivery;
+   - missing parts flag;
+   - gift recipient flag;
+   - stated customer choice (refund vs credit vs exchange vs replacement);
+   - safety/legal signals: injury/safety incident, legal threat;
+   - explicit return-abuse statement (also verify via helpdesk_customer_returns).
+3. Route the extracted facts:
+   - if no order id and the message states injury/safety/legal threat -> immediate R11
+     handoff, no refund, no waiting for an order id;
+   - if no order id otherwise -> R9-incomplete: ask for identifying information, set
+     waiting_on_customer, make no money decision, mark non-routine;
+   - otherwise continue to enrichment.
+4. Checkpoint: fixture texts for each request type and each safety/legal signal produce
+   the expected route; R9 and R11-without-order are both covered.
+
+STAGE 3 — ORDER AND CUSTOMER ENRICHMENT
+---------------------------------------
+1. Resolve the order:
+   - use the ticket's order id when unambiguous;
+   - otherwise call payments_find_orders with customer id or email, then disambiguate.
+2. Load the order with payments_get_order and normalize:
+   - customer, email, delivered_on (day 0), gift flag, dispute_open flag;
+   - every line: line_id, sku, name, paid, list_price, final_sale, kit parts and list
+     prices, refunded, credited, remaining;
+   - the shipping fee line SHIP separately.
+3. Compute remaining paid per line as paid minus already refunded. Treat remaining as the
+   hard upper bound (R6). Never request more than remaining.
+4. Fetch return history with helpdesk_customer_returns(customer, 90). R11 abuse means
+   strictly more than 3 returns (4 or more), not 3.
+5. Implement date rules in the virtual calendar:
+   - delivery day = day 0; day 30 inside a 30-day window, day 31 outside;
+   - 1-year defect cover at the calendar anniversary (same month/day next year);
+   - Feb 29 defaults to the configured documented rollover;
+   - inclusive counting for other windows (default: 45 inside, 46 outside) and the
+     seasonal Nov 15–Dec 31 window.
+6. Checkpoint: order fixtures with SHIP, final-sale, kit, gift, dispute, and remaining
+   values load correctly; boundary dates 30/31 and anniversary behave as specified.
+
+STAGE 4 — TRIAGE AND HANDOFF GATES
+----------------------------------
+1. Implement the R11 gate before any money decision. Hand off to a person when:
+   - injury or safety incident;
+   - legal threat;
+   - order has an open payment dispute;
+   - customer has more than 3 returns in the last 90 days;
+   - the message itself reports injury/safety/legal threat, even without an order.
+2. R11 handoff behavior:
+   - set status with_person;
+   - send a short plain reply saying a person will take it;
+   - cite R11;
+   - include no amount;
+   - sign "Halden Trail Support";
+   - do not post extra team-chat messages;
+   - make no refund/credit/exchange/replacement call.
+3. Implement the other non-routine states:
+   - R9-incomplete: waiting_on_customer, no money;
+   - approval-waiting: non-routine while the approval is pending.
+4. Mark R11 handoff, R9-incomplete, and approval-waiting as non-routine for success
+   accounting. Everything else reaching solved or a polite decline without a person is
+   routine. This is a marked default from Rosa's definition.
+5. Checkpoint: every R11 condition, including safety/legal without an order id, produces
+   with_person + R11 reply + zero money calls. Three returns does not hand off; four does.
+
+STAGE 5 — POLICY ENGINE
+-----------------------
+1. Implement a pure, auditable policy function with explicit rule ids. Order of evaluation:
+   a. R11 safety/legal/dispute/abuse override;
+   b. return window: R1 full refund within 30 days; R2 late-return branch after the window
+      (use authoritative terms once resolved);
+   c. R4 final sale: not returnable unless defective;
+   d. R3 defect: 1-year cover, worn or not; replacement first; refund/credit fallback if
+      out of stock or declined;
+   e. R8 gift: store credit only, including the defect fallback;
+   f. R5 shipping/label: client error -> free label + original shipping refunded;
+      otherwise no shipping refund + one $8 label fee per return;
+   g. R7 missing parts: 15% deduction on that item;
+   h. R12 kit part: kit price × part list price ÷ sum of kit list prices;
+   i. R6 cap: amount never exceeds paid minus already refunded; apply last;
+   j. R10 approval threshold on the resulting money movement.
+2. Implement the specified precedence:
+   - R12 kit share first, then R7 15%, then one $8, then R6 cap;
+   - when R5's fee applies: amount = round(base × 0.85) − 8, then R6 cap;
+   - the $8 is once per ticket/return, never per line;
+   - shipping is a separate SHIP line and is refunded only for a Halden Trail error;
+   - round to cents half away from zero, per line.
+3. Return a line-by-line calculation record: base paid, deductions, fees, shipping
+   treatment, roundings, R6 cap, final amount, and rule ids.
+4. Unknown/unstated cases must fall through to a marked default or a handoff/ask, never to
+   an invented rule. Keep R2 and R9 branches disabled until their authoritative text is
+   obtained.
+5. Checkpoint: policy unit tests reproduce the required exact results $51.43 and $43.43,
+   the $250.00 vs $250.01 boundary, R12+R7 ordering, gift+defect, and R6 capping.
+
+STAGE 6 — MONEY CALCULATION AND APPROVAL THRESHOLD
+--------------------------------------------------
+1. Build the calculation layer around the policy output:
+   - Decimal scale 2, half away from zero;
+   - per-line rounding before applying the one-per-return $8;
+   - clamp to remaining per line (R6);
+   - emit integer cents for service calls.
+2. Implement R10:
+   - any single refund/credit strictly above 25000 cents waits for approval;
+   - exactly 25000 cents does not wait;
+   - compare each money movement, not the ticket aggregate (marked default; confirm with
+     Tomas if finance intended ticket total);
+   - gate on the actual money call, not on a prose offer.
+3. Approval request:
+   - call teamchat_request_approval in #refund-approvals with amount in cents, subject
+     (ticket/order id), reason, and a stable idempotency key;
+   - store approval id, amount, subject, policy version, and correlation record;
+   - do not hold the HTTP delivery open. Return "deferred" promptly.
+4. Checkpoint: boundary tests pass; approved amount is never silently recomputed under a
+   newer policy version.
+
+STAGE 7 — OFFERS, CUSTOMER CHOICE, AND WAITING
+---------------------------------------------
+1. Never execute money merely because an amount was calculated.
+2. For an offer that needs a customer choice (credit, exchange, replacement):
+   - reply with the offer;
+   - set waiting_on_customer;
+   - do not call credit/exchange/replacement until a later customer message chooses.
+3. For defects:
+   - offer replacement first;
+   - on out_of_stock or customer decline, use the policy fallback: refund, or store credit
+     for a gift recipient, with R5 treatment applied.
+4. Exchange is even: no extra charge and no extra credit. If payments_exchange requires an
+   amount that policy does not define, stop and ask a person; do not invent a price.
+5. On a later customer reply:
+   - resume at enrichment/policy evaluation;
+   - keep the same ticket and the same bound policy version;
+   - never duplicate a reply or effect already recorded.
+6. If the customer declines a solution, send a short policy-based reply and close as solved
+   only when no person is needed and no prohibited refund is involved.
+7. Checkpoint: offer fixtures produce waiting_on_customer and zero money calls; a later
+   acceptance produces exactly one correct money call.
+
+STAGE 8 — APPROVAL CALLBACK WORKFLOW
+------------------------------------
+1. Implement approval.decided handling by approval id:
+   - approved: execute only the approved money movement, still subject to R6 remaining,
+     idempotency, and the stored amount/policy version. Do not substitute a different
+     amount or version.
+   - rejected: make no refund/credit call; send a short reply citing R10; default the
+     ticket status to with_person (marked default; confirm with Rosa/Ivy).
+   - pending/unknown: wait; never fall through into a payment.
+2. Keep the approval under the limit/version in force when it was requested. Do not
+   recompute an old request under a new limit.
+3. If no decision arrives, do not pay; leave the ticket waiting/with a person and record
+   the unresolved decision.
+4. Checkpoint: rejected and pending approvals produce zero money calls; approved pays once;
+   duplicate callbacks do not pay twice.
+
+STAGE 9 — MONEY AND FULFILMENT EXECUTION
+----------------------------------------
+1. Implement service calls through the mold tools:
+   - payments_refund for original-payment refunds;
+   - payments_credit for gift recipients/store credit;
+   - payments_exchange for exchanges;
+   - payments_replacement for same-item replacements;
+   - payments_label for return labels.
+2. Put an idempotency key on every money/label/status/note/reply call:
+   - shape {ticket_id}:{line_id}:{action}, stable for the life of that effect;
+   - no timestamps or attempt numbers;
+   - money keys derive from ticket and line, not request_id, so re-delivery cannot pay
+     twice; a genuinely new request for the same line/action must use a different key;
+   - reuse the same key for retries.
+3. Implement error handling:
+   - out_of_stock: R3 fallback to refund/credit; do not loop;
+   - exceeds_remaining: treat as R6 cap signal, recalculate, never retry the same amount;
+   - ticket_merged: stop, no reply;
+   - refund.settled: reconcile later with the refund record; do not assume settlement at
+     refund-call time.
+4. For client-error returns, default to one refund net of the $8 fee. Do not create a
+   second $8 charge unless practice proves the label tool is required to record the label.
+   Confirm with Sam; keep this configurable.
+5. Checkpoint: each money path is exercised against a test-mode stub; duplicate retries
+   produce one effect; out_of_stock and exceeds_remaining trigger the correct fallback.
+
+STAGE 10 — REPLY, STATUS, AND CLOSURE
+-------------------------------------
+1. Implement the reply renderer:
+   - plain, short language;
+   - name the applicable clause id(s), e.g. R1, R5, R10, R11;
+   - give a short plain restatement of the rule;
+   - end with the signature exactly on its own line:
+       Halden Trail Support
+2. Status rules:
+   - waiting_on_customer: asked for information or a choice;
+   - with_person: R11 handoff, or rejected approval (default);
+   - solved: completed outcome or policy-compliant decline with no person needed;
+   - open: genuinely not yet actioned.
+3. Do not reply on a merged ticket; do not send duplicate replies on re-delivery.
+4. Never include an amount in an R11 handoff. Do not expose internal approval mechanics.
+5. Checkpoint: snapshot tests for each reply type, including signature on its own line and
+   R11 with no amount.
+
+STAGE 11 — DECISION LEDGER AND AUDIT
+------------------------------------
+1. Record per ticket at minimum:
+   - ticket, customer, order ids; extractor version; policy version bound at open;
+   - extracted facts and source text used;
+   - each rule evaluated, with inputs, calculation, rounding, and outcome;
+   - every tool call with idempotency key and result;
+   - approval id/status/correlation and the version under which requested;
+   - replies, status changes, and timestamps;
+   - handoff reason (R11 category, R9-incomplete, approval-waiting) or routine closure.
+2. Make the ledger append-only enough for audit; use it as the source for re-delivery
+   checks.
+3. Checkpoint: for any ticket, an auditor can reconstruct why the app paid, declined,
+   waited, or handed off, with the exact rule ids.
+
+STAGE 12 — RELIABILITY
+----------------------
+1. Retry read/write helpdesk calls on 503 service_unavailable:
+   - wait briefly;
+   - repeat the same call with the same idempotency key;
+   - at most 3 attempts;
+   - always inside the remaining deadline.
+2. A single failed attempt must not fail the ticket. Do not retry storm.
+3. Do not block on human approval. Defer and let the approval callback be a separate
+   delivery with its own deadline.
+4. Process at ~400 requests/week without losing tickets; make ticket work resumable.
+5. Checkpoint: a 503 injection test recovers by attempt 2 or 3 and creates no duplicate;
+   a permanent outage records the failure without duplicate effects.
+
+STAGE 13 — TEST SUITE
+---------------------
+Build and run automated tests covering at least:
+- day 0/30/31 window boundaries;
+- 1-year anniversary and Feb 29 rollover default;
+- 3 vs 4 returns in 90 days for R11;
+- R11 categories, including safety/legal without an order id;
+- R9-incomplete ask-and-wait;
+- final sale with and without defect;
+- defect replacement, out_of_stock fallback, customer decline;
+- gift + defect + R5 fees -> credit only;
+- R5 client error -> free label + shipping refunded;
+- R5 client non-error -> no shipping refund + one $8;
+- R7 15% deduction;
+- R12 kit share, including R12 + R7 + $8 + R6 ordering;
+- exact outputs $51.43 and $43.43;
+- R10 boundaries: 25000 vs 25001 cents; per-movement comparison;
+- approval approved/rejected/pending, no fall-through on rejection;
+- duplicate ticket delivery and retry idempotency;
+- merged ticket produces no reply/effect;
+- refund.settled reconciliation;
+- reply snapshot including "Halden Trail Support" on its own line.
+Checkpoint: full suite green in test mode; required exact values asserted, not approximated.
+
+STAGE 14 — SUCCESS MEASUREMENT AND RELEASE
+------------------------------------------
+1. Implement success accounting:
+   - routine = reaches solved or a polite policy decline without a person;
+   - non-routine = R11 handoff, R9-incomplete, approval-waiting (marked default);
+   - target: at least 70% of routine tickets close without a person;
+   - hard constraint: zero refunds that break policy.
+2. Add a small report/dashboard from the ledger for routine vs non-routine counts and
+   policy-violation checks.
+3. Run end-to-end practice against the test world:
+   - verify test-mode-only money calls;
+   - verify no extra team-chat posts beyond approval requests;
+   - reset practice state if needed, then replay representative tickets.
+4. Package the release:
+   - version, repo_url, commit_sha, webhook_url, endpoints.health;
+   - record notes and any marked defaults still awaiting confirmation.
+5. Deploy in test mode, probe health, then call mark_build_complete with the order_id and
+   release contract. One call per run.
+6. Post-release acceptance:
+   - confirm webhooks are delivered and acknowledged promptly;
+   - confirm approvals are separate deliveries;
+   - monitor routine closure rate and any exceeds_remaining/out_of_stock/503 events;
+   - fix only through a new versioned release; keep old policy bindings intact.
+
+DEFINITION OF DONE
+-------------------
+- All 14 stages are implemented and their checkpoints pass.
+- R1–R12 are encoded as explicit, versioned rules with rule ids in every decision.
+- Money is integer cents/Decimal scale 2; $51.43 and $43.43 tests pass exactly.
+- R10, R11, R9, R6, R8, R5, R7, and R12 precedence is covered by tests.
+- Re-delivery, retries, merged tickets, and approval callbacks cannot duplicate effects.
+- Replies are plain, cite the clause, and end with "Halden Trail Support".
+- Test mode is enforced; no live money call is possible.
+- Ledger can reconstruct every decision and handoff.
+- Routine closure target and zero-policy-violation constraint are measurable.
+- Remaining marked defaults are configurable and recorded, not hard-coded as fact.
