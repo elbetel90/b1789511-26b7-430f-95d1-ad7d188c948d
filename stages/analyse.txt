@@ -1,263 +1,354 @@
-HALDEN TRAIL RETURNS DESK — STAGED PRODUCT ANALYSIS
-====================================================
+HALDEN TRAIL RETURNS DESK — PRODUCT ANALYSIS
+=============================================
 
 Source: mold.json (rules, answers, decisions, service catalogue).
+Scope: an application that handles roughly 400 return/refund requests per week. For each
+ticket it must read the request, identify the order, apply the published returns policy
+(R1–R12 plus the holiday change), calculate the correct outcome, issue a refund/credit/
+exchange/replacement only when authorized, ask the customer when information is missing, and
+hand exceptional cases to a person. Every decision must cite the policy clause it rests on.
 
-Purpose
--------
-Build a returns-desk application that handles roughly 400 return/refund requests a week.
-For each ticket it must read the request, identify the order, apply the published returns
-policy (R1–R12), calculate the correct outcome, issue a refund/credit/exchange/replacement
-when authorized, ask the customer for missing information, and hand exceptional cases to a
-person. Every decision must cite the policy clause it rests on. Routine tickets must close
-without human involvement; no refund may violate the policy.
+Success is not measured by ticket volume alone. Rosa's definition is:
+- at least 70% of routine tickets close without a person touching them;
+- zero refunds that break the policy.
 
-All money calls are TEST MODE ONLY. They must go to the test payment system, never live
-money. Amounts in the service APIs are integer minor units (cents). Customer-facing prices
-include tax and no extra tax may be added.
+The work below is ordered. Later stages may return a ticket to an earlier stage when the
+customer replies with missing information or a choice, or when an approval decision arrives.
 
-The work decomposes into the following ordered stages. A stage must not be skipped; later
-stages may send the ticket back to an earlier stage when a customer replies or an approval
-decision arrives.
+OPERATING CONSTRAINTS
+---------------------
+- TEST MODE ONLY: every payment call goes to the test payment system, never live money. The
+  app must refuse startup or refuse money calls if configured against live payments.
+- Amounts in the service APIs are integer minor units (cents). Customer prices include tax;
+  never add tax.
+- Use decimal arithmetic at scale 2, never binary floating point. All reported monetary
+  values must reproduce exactly to the cent.
+- Public policy pages (policy_list/policy_read) can be out of date. When a page conflicts
+  with a person's answer or with mold.json, the people/mold answer controls; record the
+  discrepancy rather than silently inventing a rule.
+- The app may ask people questions with ask_person. Unanswered or ambiguous policy points
+  must remain marked, configurable defaults, not invented rules.
+
+POLICY VERSIONS AND THE CHANGE ORDER
+------------------------------------
+Two policy versions exist:
+- previous_version "1": the base R1–R12 rules.
+- policy_version "holiday": the current change order.
+
+The holiday change ("starts now") states:
+1. H1: orders delivered from 15 November through 31 December inclusive are in the holiday
+   range.
+2. H2: holiday-range orders get 45 days for a full refund; other orders keep 30 days.
+3. H3: store credit for a late return gets a 10% bonus on the credit amount, after the label
+   fee.
+4. H4: the approval limit drops to $150.
+5. H5: everything else stays the same.
+
+The product must therefore:
+- Bind a ticket to the policy version in force when the ticket was opened. Store that version
+  on the ticket record, the decision record, and any approval correlation record.
+- Apply "holiday" to tickets opened after the change and "1" to tickets already open before
+  it, unless a person explicitly directs otherwise.
+- Keep an approval requested under an older limit/version at that old amount and version. Do
+  not silently recompute it under the holiday limit if the approval was already requested.
+- Treat the seasonal year as the 15 November–31 December interval containing the shift's
+  virtual_now. This is a marked default (B19); confirm the year boundary with Ivy if needed.
+- Apply inclusive day counting consistently: day 30 inside a 30-day window and day 31
+  outside; on the same default, day 45 inside the 45-day holiday window and day 46 outside
+  (B18).
+- The R10 equality rule remains: an amount strictly above the limit waits; an amount exactly
+  at the limit does not (B21). Under holiday this means $150.00 exactly does not wait and
+  $150.01 does.
 
 STAGE 0 — CONFIGURATION AND STARTUP
 -----------------------------------
 The product must:
-- Load the active returns policy and its version, the approval channel and limit, reply
-  templates, and the test-payment configuration.
-- Refuse to start, or refuse to make money calls, if it is pointed at live payments.
-- Keep policy rules versioned. Bind a ticket to the policy version in force when the ticket
-  was opened; store that version on the ticket/decision record and on any approval
-  correlation record. Do not silently re-evaluate an old ticket under a newer policy.
-- Use decimal arithmetic at scale 2 for all money (never binary floating point).
+- Load the active policy version and text, the previous version, the approval channel
+  (#refund-approvals), the approval limit in cents, reply templates/signature, and the
+  test-payment configuration.
+- Enforce test mode before any money call. Never send live money.
+- Keep policy rules versioned and selectable. Record which version was bound to each ticket.
+- Use Decimal at scale 2 for every monetary calculation. Store/send integer cents.
+- Expose the configuration needed for operation, including a health endpoint if the release
+  contract requires one.
+- Make unresolved points visible as marked defaults, not hidden constants.
 
-STAGE 1 — TICKET INTAKE
------------------------
+STAGE 1 — TICKET INTAKE AND RE-DELIVERY SAFETY
+----------------------------------------------
 The product must:
 - Retrieve each ticket with helpdesk_get_ticket: customer, order id, channel, text, status,
   reply count, and merged-into ticket.
-- Treat the customer's latest message in the context of the ticket history/replies.
-- Notice merged tickets. A merged ticket takes no customer reply (the service returns
-  ticket_merged). Do not create duplicate refunds/replies for the same underlying case.
-- Be safe to re-deliver: seeing a ticket again must not repeat an effect already recorded
-  for that ticket.
+- Interpret the customer's latest message in the context of the ticket history and replies.
+- Detect merged tickets. A merged ticket takes no customer reply (the service returns
+  ticket_merged). Do not duplicate a reply, status change, or money effect for the same
+  underlying case.
+- Be safe to re-deliver. Seeing the same ticket again must not repeat an effect already
+  recorded for that ticket.
+- Bind the policy version at ticket open time, before deciding anything.
 
-STAGE 2 — FACT EXTRACTION AND POLICY VERSION BINDING
------------------------------------------------------
-The product must extract structured facts from the ticket text. A model or fixed classifier
-may do the extraction; the policy function then trusts those structured facts. Record the
-extractor version in the decision ledger.
-Facts to extract include:
+STAGE 2 — FACT EXTRACTION
+-------------------------
+The product must extract structured facts from ticket text. A model or a fixed classifier may
+do the extraction; the policy function consumes the structured facts and does not re-read
+prose. Record the extractor version in the decision ledger (B29).
+
+Extract at least:
 - request type: return, refund, store credit, exchange, replacement, missing information,
   status question, complaint/other;
-- order id and/or order line references, if supplied;
+- order id and/or line references supplied by the customer;
 - item condition: unused/original condition, used, worn;
 - reason: changed mind, wrong item, damaged on arrival, defective in normal use, missing
-  parts, final sale, gift, late return, etc.;
+  parts, final sale, gift, late return, refused delivery, other;
 - whether parts/accessories are missing;
 - whether the customer is a gift recipient;
 - whether the customer has stated a choice (refund vs credit vs exchange vs replacement);
 - safety/legal signals: injury or safety incident, legal threat;
-- any explicit statement that the customer has already returned too many items (also verify
-  with the service).
-Bind the ticket to its policy version at this point (or at open time, if known earlier).
+- any return-abuse statement (also verify with helpdesk_customer_returns).
 
-If the order cannot be identified:
-- If the message itself states an injury/safety incident or a legal threat, go immediately to
-  the R11 handoff. Do not wait for an order id and do not refund.
-- Otherwise this is an incomplete R9 ticket. Ask the customer for the identifying information
-  needed to locate the order, set waiting_on_customer, and make no money decision. Treat
-  R9-incomplete as non-routine (see success accounting).
+Routing from extraction:
+- If the message itself states an injury/safety incident or a legal threat, go to the R11
+  handoff even without an order id. Do not wait for an order and do not refund (B25).
+- If there is no order id and no safety/legal signal, this is an R9-incomplete ticket: ask
+  for the identifying information needed to locate the order, set waiting_on_customer, and
+  make no money decision.
+- Otherwise continue to enrichment.
 
 STAGE 3 — ORDER AND CUSTOMER ENRICHMENT
 ---------------------------------------
 The product must:
 - Find the customer's orders with payments_find_orders using the customer id or email when
   the ticket does not give an unambiguous order id.
-- Read the order with payments_get_order: customer, email, delivered_on (local delivery date,
-  day 0), gift flag, open-dispute flag, and every line (line_id, sku, name, paid, list_price,
-  final_sale, kit parts and their list prices, refunded, credited, remaining). The shipping
-  fee is the SHIP line.
-- Use delivered_on as day 0 for all date/window arithmetic. Day 30 is inside a 30-day window;
-  day 31 is outside. A 1-year defect window is the calendar anniversary of delivery (same
-  month/day next year). For a Feb 29 delivery the rollover is unspecified; use the documented
-  default and record it.
+- Read the order with payments_get_order: customer, email, delivered_on (the local delivery
+  date, day 0), gift flag, dispute_open flag, and every line (line_id, sku, name, paid,
+  list_price, final_sale, kit parts and their list prices, refunded, credited, remaining).
+  The shipping fee is the SHIP line.
+- Use delivered_on as day 0 for all date/window arithmetic. Day 30 is inside a 30-day
+  window; day 31 is outside. A 1-year defect window is the calendar anniversary of delivery
+  (same month/day next year). For a 29 February delivery the rollover is unspecified; use a
+  documented default and record it (B17).
+- Determine the applicable refund window under the bound policy version:
+  - previous "1": 30 days;
+  - holiday: 45 days when the delivery falls in the inclusive 15 November–31 December
+    holiday range, otherwise 30 days.
 - Check the customer's return history with helpdesk_customer_returns(customer, 90) for the
   R11 "more than 3 returns in the last 90 days" condition. The condition is strictly more
-  than three (4 or more).
-- Use "remaining" (paid minus already refunded) as the hard upper bound for a line. Never
-  request more than remaining; if the policy calculation is higher, pay remaining and cite
-  R6. payments_refund also refuses amounts above remaining (exceeds_remaining).
-- Treat every amount as cents and preserve the distinction between item lines, the SHIP line,
-  and fees.
+  than three, so four or more triggers handoff; three does not.
+- Treat remaining = paid − already_refunded as the hard upper bound for a line (R6). Never
+  request more than remaining. If the policy calculation is higher, pay/recredit remaining
+  and cite R6. payments_refund also refuses amounts above remaining (exceeds_remaining).
+- Preserve the distinction between item lines, the SHIP line, and fees.
 
-STAGE 4 — TRIAGE / HANDOFF AND NON-ROUTINE GATES
+STAGE 4 — TRIAGE, HANDOFF, AND NON-ROUTINE GATES
 ------------------------------------------------
-The product must first decide whether this ticket may be decided by the app.
+The product must decide first whether it may decide the ticket at all.
 
 R11 handoff — pass to a person and make no refund/credit/exchange/replacement decision when
-any of the following applies:
+any of these applies:
 - an injury or safety incident is reported;
 - a legal threat is made;
 - the order has an open payment dispute;
 - the customer has made more than 3 returns in the last 90 days (strictly more than 3);
-- the message itself states an injury/safety incident or legal threat, even if no order has
-  been identified.
-For a handoff: set the ticket to with_person; send a short, plain reply saying a person will
-take it, cite R11, include no amount, and sign "Halden Trail Support". Do not post extra
-messages to team chat. Do not issue money.
+- the customer message itself states an injury/safety incident or legal threat, even if no
+  order has been identified.
+
+For an R11 handoff:
+- set the ticket status to with_person;
+- send a short, plain reply saying a person will take it;
+- cite R11;
+- include no amount;
+- sign "Halden Trail Support" on its own line;
+- do not post extra messages to team chat;
+- do not issue money or an offer that constitutes a decision.
 
 Other non-routine states:
 - R9-incomplete: missing identification/order information. Ask and wait; do not decide.
-- Approval-waiting: a refund/credit above the approval limit requires a human approval in
+- Approval-waiting: a refund/credit above the approval limit is waiting for a human in
   #refund-approvals. This is non-routine even though the app does the rest of the work.
 
-Everything else that reaches "solved" or a polite policy decline without a person is a
-routine ticket for success measurement.
+Everything else that reaches solved or a polite policy decline without a person is routine
+for success measurement. This accounting is a marked default (B13); Rosa's sentence is the
+only stated definition and the harness does not compute the actual score.
 
 STAGE 5 — POLICY EVALUATION
 ---------------------------
 Evaluate the applicable rules in a defensible order. The policy function must be explicit,
-auditable, and must not infer rules that are not present. At minimum:
+auditable, and must not infer rules that are not present.
 
+Rule summary from the mold:
+- R1 Return window: unused items in original condition returned within 30 days of delivery
+  get a full refund to the original payment method. Delivery day is day 0, so day 30 is
+  inside and day 31 outside. Prices include tax.
+- R2 Late return: a return after the full-refund window follows the late-return rule. The
+  mold's answer text for R2 is duplicated/ambiguous and does not state its full terms; B58
+  refers to "R2/day-60". Do not invent the missing terms. Obtain the authoritative R2 text or
+  Ivy's answer before enabling a full R2 calculation. The holiday change adds a 10% bonus to
+  late-return store credit (see money rules).
+- R3 Defects: an item defective in normal use is covered for 1 year from delivery, worn or
+  not. Offer a replacement first; if the replacement is out of stock or the customer
+  declines, refund the item in full.
+- R4 Final sale: final-sale items cannot be returned unless defective. A defective final-sale
+  item follows R3 and R5's error branch (B26).
+- R5 Shipping/label: when the return is Halden Trail's error (wrong item, damaged on arrival,
+  defective), the label is free and the original shipping fee is refunded. Otherwise the
+  shipping fee is not refunded and an $8 label fee is deducted once per return.
+- R6 Cap: a refund or credit never exceeds what was paid for the returned items, less
+  anything already refunded on them.
+- R7 Incomplete returns: an item returned without parts it was sold with gets a 15% deduction
+  on that item.
+- R8 Gifts: a gift recipient gets store credit only. Apply this also to the defect fallback;
+  apply R5's shipping treatment inside the credit (B27).
+- R9 Identification: missing return identification must be requested and waited on; no money
+  decision until supplied. The mold does not give reliable identification details; ask Ivy
+  and keep the requirement configurable.
+- R10 Approval: any single refund or credit above the approval limit waits for approval in
+  #refund-approvals. Under previous version "1" the limit is $250; under holiday it is $150.
+  The equal amount does not wait.
+- R11 Handoff: injury/safety incident, legal threat, open payment dispute, or more than 3
+  returns by the same customer in the last 90 days. Pass to a person and make no refund
+  decision.
+- R12 Kits: a returned kit part is refunded at kit price × part list price ÷ the sum of the
+  kit's list prices.
+
+Evaluation order:
 1. R11 safety/legal/dispute/return-abuse handoff overrides all money decisions.
-2. Determine the return window from delivered_on:
-   - R1: unused items in original condition, returned within 30 days of delivery, receive a
-     full refund to the original payment method. Delivery day is day 0, so day 30 is inside
-     and day 31 is outside.
-   - R2: a return after the full-refund window follows the late-return rule. The mold's R2
-     answer text is duplicated/inconsistent, while decision B58 refers to "R2/day-60"; do
-     not invent the missing terms. Obtain the authoritative R2 text (or Ivy's answer) and
-     encode it as a versioned rule. Outside the applicable window, a later defect claim does
-     not extend coverage.
-3. R4 final sale: final-sale items cannot be returned unless defective.
-4. R3 defects: an item defective in normal use is covered for 1 year from delivery, worn or
-   not. Offer a replacement first; if the replacement is out of stock or the customer
-   declines, refund the item in full. A final-sale item that is defective follows R3 and
-   R5's error branch; it is not excluded by R4.
-5. R8 gifts: a gift recipient gets store credit only, never a cash/card refund. Apply this
-   also to the defect fallback (credit instead of refund). Apply R5's shipping treatment
-   inside the credit outcome.
-6. R5 shipping/label:
-   - If the return is Halden Trail's error (wrong item, damaged on arrival, defective), the
-     return label is free and the original shipping fee is refunded.
-   - Otherwise the shipping fee is not refunded, and an $8 label fee is deducted once per
-     return.
-7. R7 incomplete returns: an item returned without parts it was sold with gets a 15%
-   deduction on that item.
-8. R12 kits: a returned kit part is refunded at:
-       kit price × part list price ÷ sum of the kit's list prices.
-   Round per line, then apply any other deductions/fees, then the R6 cap.
-9. R6 cap: a refund or credit never exceeds what was paid for the returned items, less
-   anything already refunded on them. Apply this last, per line and against the ticket's
-   remaining paid amounts.
-10. R10 approval applies to the money movement that remains after the policy calculation.
+2. Determine the applicable window from delivered_on and the bound policy version (R1, the
+   holiday H1/H2 change, or R2 for late returns).
+3. R4 final sale: not returnable unless defective.
+4. R3 defects: 1-year cover, replacement first, fallback to refund/credit.
+5. R8 gifts: credit only, including the defect fallback.
+6. R5 shipping/label treatment.
+7. R7 missing-parts deduction.
+8. R12 kit-part share.
+9. R6 cap against remaining paid.
+10. R10 approval on the resulting money movement.
 
-Precedence when both R12 and R7 apply: calculate the kit-part share first (R12), then the
-15% incomplete deduction, then the one-per-return $8, then the R6 cap. When R5's fee applies,
-the default calculation is:
-    amount = round(base × 0.85) − 8
-then cap by remaining paid (R6). All rounding is to cents, half away from zero, per line.
+Precedence and calculation defaults (marked defaults from mold decisions):
+- If both R12 and R7 apply: calculate the kit-part share first, then the 15% incomplete
+  deduction, then the one-per-return $8, then the R6 cap (B22/B46).
+- When R5's fee applies to the item calculation: amount = round(base × 0.85) − 8, then apply
+  the R6 cap (B22). If the source/practice instead supports a separate label charge, do not
+  create both a net-of-$8 refund and a second charge.
+- The $8 label fee is once per return/ticket, not once per line (B23). A multi-item ticket
+  pays at most one $8 fee.
+- Shipping is a separate SHIP line. Refund it only when R5 says the return is Halden Trail's
+  error; otherwise leave it unrefunded.
+- Round half away from zero to cents, per line, then apply the one-per-return fee once (B16).
+  Use Decimal, scale 2 (B47).
+- Outside the defect window, R4 or R2/day-60 applies and a defect claim does not extend
+  coverage (B58).
+- Exchange is even: no extra charge and no extra credit until a person says otherwise. If the
+  exchange service requires an amount, do not invent a price (B59).
+- For an unstated "refused delivery" case: ask Ivy; default to treating it as the client's
+  error, replacement first (same shape as R3), free label, and shipping refunded if money is
+  returned (B28).
 
-The $8 label fee is once per return/ticket, not once per line. A multi-item ticket pays at
-most one $8 fee. The shipping fee is a separate SHIP line: refund it only when R5 says the
-client was at fault; otherwise leave it unrefunded.
+STAGE 6 — MONEY CALCULATION, HOLIDAY BONUS, AND APPROVAL THRESHOLD
+------------------------------------------------------------------
+The product must produce a line-by-line calculation record: base paid, deductions, fees,
+shipping treatment, roundings, R6 cap, final amount, and the rule ids used.
 
-STAGE 6 — MONEY CALCULATION AND APPROVAL THRESHOLD
---------------------------------------------------
-The product must produce a line-by-line calculation record: base paid amount, deductions,
-fees, shipping treatment, roundings, R6 cap, final amount, and the rule ids used.
-- Use Decimal at scale 2, round half away from zero.
-- Required unit cases include exact outputs of $51.43 and $43.43 (B16). Do not hand-wave
-  cents; reproduce these values exactly in tests.
-- R10: any single refund or credit above $250 must wait for approval in #refund-approvals.
-  $250.00 exactly does not need approval. Amounts strictly above the limit wait; the equal
-  amount does not.
+Money handling:
+- Decimal at scale 2; round half away from zero; emit integer cents to the service.
+- Required exact regression values: $51.43 and $43.43 (B16). Reproduce these exactly in unit
+  tests; do not hand-wave cents.
+- For client-error returns, the default is one refund/recredit net of the $8 fee. Do not
+  create a second $8 charge unless practice shows the label tool is required to record a
+  label. Ask Sam; keep this a marked default (B8).
+- For holiday late-return store credit: apply the label fee first, then add a 10% bonus on
+  the resulting credit amount (H3). Round to cents. Because the underlying R2 entitlement is
+  still ambiguous, keep the bonus calculation isolated and configurable until Ivy confirms it.
+  Do not apply the holiday late-credit bonus to a non-late credit or to a refund.
+- Apply R6 to every refund/credit after the calculation: amount ≤ paid − already_refunded.
+  If the calculated amount exceeds remaining, pay/recredit remaining and cite R6 (B45).
+
+R10 approval threshold:
+- Any single refund or credit strictly above the limit waits for approval in
+  #refund-approvals. Exactly at the limit does not wait.
+- Limits by bound policy version: previous "1" = $250.00 (25000 cents); holiday = $150.00
+  (15000 cents).
 - Default interpretation: compare each individual money movement to the limit, not the
-  ticket's aggregate outcome. This is a marked default because "single" is not fully defined;
-  confirm with Tomas if finance intended a ticket total.
-- For gift recipients, any credit above the limit also waits before payments_credit.
-- Do not request an approval for a mere prose offer. Gate on the actual money call. If a
-  customer later accepts a credit above the limit, request approval before calling
-  payments_credit.
-- Approval requests use teamchat_request_approval in #refund-approvals with amount, subject
-  (ticket/order id), and reason. This is the only team-chat post the app should make unless a
-  person explicitly asks for another.
+  ticket's aggregate outcome. This is a marked default because "single" is not fully
+  defined; ask Tomas if finance intended the ticket total (B24).
+- Gate on the actual money call, not on a prose offer (B44). If a customer later accepts a
+  credit above the limit, request approval before payments_credit.
+- Create approval requests only with teamchat_request_approval in #refund-approvals, with
+  amount, subject (ticket/order id), reason, and a stable idempotency key. Do not post other
+  team-chat messages unless a person explicitly asks (B49).
+- Store the approval id, amount, subject, policy version, and correlation record.
 
-STAGE 7 — OFFER, CUSTOMER CHOICE, AND WAITING
----------------------------------------------
-The product must not execute a money movement merely because it has calculated one.
+STAGE 7 — OFFERS, CUSTOMER CHOICE, AND WAITING
+----------------------------------------------
+The product must not execute money merely because it calculated an amount.
 - When the right outcome is an offer (credit, exchange, replacement) and the customer has not
   chosen, reply with the offer, set waiting_on_customer, and do not call credit/exchange/
-  replacement yet. Wait for a later customer message to choose.
-- For defects, offer replacement first. If the replacement is out of stock or the customer
-  declines, move to the policy fallback (refund, or store credit for a gift recipient).
-- An exchange is an even exchange: no extra charge and no extra credit until a person says
-  otherwise. Do not invent a price if the exchange service requires an amount; stop and ask
-  a person.
+  replacement yet (B9). Wait for a later customer message to choose.
+- For defects, offer a replacement first. If it is out of stock or the customer declines, move
+  to the policy fallback: refund, or store credit for a gift recipient, with the R5 treatment
+  applied.
+- An exchange is even: no extra charge and no extra credit. Do not invent a price.
 - If a later customer message supplies missing identification or makes a choice, resume at
-  enrichment/policy evaluation using the same ticket and policy version.
-- If the customer declines a solution, issue a short policy-based reply and close as solved
+  enrichment/policy evaluation using the same ticket and bound policy version.
+- If the customer declines a solution, send a short policy-based reply and close as solved
   only if that does not require a person and does not involve a prohibited refund.
 
-STAGE 8 — APPROVAL WORKFLOW
----------------------------
+STAGE 8 — APPROVAL CALLBACK WORKFLOW
+------------------------------------
 For a money movement above the limit:
-- Create the approval request with a stable idempotency key, amount in cents, subject, and
-  reason. Record the approval id and the policy version on the correlation record.
-- The ticket's first webhook response must return promptly ("deferred") within its deadline.
-  Do not hold the HTTP call open until a human approves. The approval is a separate delivery
-  with its own deadline.
+- The first delivery must return a prompt deferral ("deferred") within its deadline. Do not
+  hold the HTTP call open until a human approves. The approval decision is a separate
+  delivery with its own deadline (B60).
 - On approval.decided:
-  - approved: execute only the approved money movement (still subject to R6 remaining and
-    idempotency); if the amount or policy version differs, do not silently substitute.
-  - rejected: do not refund or credit. Send a short reply citing R10, make no payment call,
-    and default the ticket status to with_person. This default is not a source rule; confirm
-    the desired status with Rosa/Ivy.
-  - pending/unknown: wait; do not fall through into a payment.
-- If the approval was requested under an older limit, keep the old amount/version; do not
-  recompute the request under a new limit.
-- If no decision arrives, do not pay. The ticket remains waiting/with a person and the
-  decision is recorded as unresolved.
+  - approved: execute only the approved money movement, still subject to R6 remaining,
+    idempotency, and the stored amount/policy version. If the amount or policy version
+    differs, do not silently substitute.
+  - rejected: do not refund or credit. Send a short reply citing R10 and make no payment
+    call. The desired status is unspecified; the marked default is with_person, to be
+    confirmed with Rosa/Ivy (B11).
+  - pending/unknown: wait; never fall through into a payment.
+- Keep an approval requested under an older limit/version at that old amount and version. Do
+  not recompute it under holiday's $150 limit (B20).
+- If no decision arrives, do not pay. Leave the ticket waiting/with a person and record the
+  unresolved decision.
 
 STAGE 9 — EXECUTION OF MONEY AND FULFILMENT CALLS
--------------------------------------------------
+------------------------------------------------
 The product must execute the exact authorized outcome through the service tools:
-- Refund to the original payment method via payments_refund, with amount, line_id, order_id,
+- Refund to the original payment method via payments_refund with amount, line_id, order_id,
   and reason.
 - Store credit via payments_credit (gift recipients get credit, never a refund).
 - Exchange via payments_exchange with the replacement sku; replacement via
   payments_replacement for the same item.
-- Return label via payments_label with free=true for a Halden Trail error, otherwise the
+- Return label via payments_label with free=true for a Halden Trail error; otherwise the
   applicable charged/free setting.
-- For client-error returns, the default is one refund net of the $8 fee. Do not also create
-  a second $8 charge unless practice shows the label tool is required to record the label.
-  This avoids double charging. Confirm this default with Sam before relying on it.
+- For client-error returns, default to one refund/recredit net of the $8 fee. Do not also
+  create a second $8 charge unless practice shows the label tool is required to record the
+  label. Confirm this default with Sam (B8).
 - Every money/label/status/note/reply call must carry an idempotency key. Keys must be stable
-  for the life of that effect: use {ticket_id}:{line_id}:{action}. Do not put timestamps or
-  attempt numbers in the key. Money keys must be derived from ticket and line, not from a
-  request_id, so a second delivery of the same ticket cannot pay twice. A genuinely new
-  request for the same line/action must use a different key.
+  for the life of that effect: {ticket_id}:{line_id}:{action} (B15). Do not put timestamps or
+  attempt numbers in the key.
+- Money keys must be derived from ticket and line, not from a request_id, so a second
+  delivery of the same ticket cannot pay twice. A genuinely new request for the same
+  line/action must use a different key (B32).
 - Use the same key when retrying the same call.
 - Check out_of_stock responses. For R3, fall back from replacement to full refund (or credit
   for a gift recipient) as the policy requires. Do not loop on out_of_stock.
-- Check exceeds_remaining responses. Treat them as a cap signal; recalculate within R6 and
-  never retry the same over-limit amount blindly.
+- Check exceeds_remaining responses. Treat them as an R6 cap signal; recalculate within the
+  cap and never retry the same over-limit amount blindly.
 - Handle refund.settled webhooks later and reconcile them with the original refund record.
   Settlement is asynchronous and must not be assumed at refund-call time.
 
 STAGE 10 — REPLY, STATUS, AND CLOSURE
--------------------------------------
+------------------------------------
 The product must:
 - Reply in plain, short language. Name the applicable clause id(s) and give a short plain
-  restatement of the rule (for example R1, R5, R10).
+  restatement of the rule (for example R1, R5, R10, or the holiday change) (B48).
 - End with the signature exactly on its own line:
       Halden Trail Support
 - Never include an amount in an R11 handoff reply. Never expose internal approval mechanics
   beyond what the customer needs.
 - Set status consistently:
     waiting_on_customer — the app asked the customer for information or a choice;
-    with_person — R11 handoff, or approval rejected (default);
+    with_person — R11 handoff, or an approval rejection (default);
     solved — the outcome was completed or a policy-compliant decline was communicated and no
     person is needed;
     open — only when genuinely not yet actioned.
@@ -272,31 +363,53 @@ The product must keep a decision ledger per ticket containing at least:
 - extracted facts and the source text used;
 - each rule evaluated, its inputs, calculation, rounding, and outcome;
 - every tool call with its idempotency key and result;
-- approval id/status/correlation and the version under which it was requested;
+- approval id/status/correlation and the version/limit under which it was requested;
 - replies/status changes and timestamps;
 - handoff reason (R11 category or R9-incomplete or approval-waiting) or routine closure.
 
 Reliability requirements:
 - Retry read and write help-desk calls that return 503 service_unavailable. Wait briefly and
   repeat the same call with the same idempotency key, at most 3 attempts, and always within
-  the remaining deadline. A single failed attempt must not fail the ticket.
+  the remaining deadline. A single failed attempt must not fail the ticket (B14).
 - Do not create duplicate effects under retries. Do not block on human approval.
 - Process at the stated weekly volume (about 400 requests/week) without losing tickets.
+- Keep per-order question/change-order bookkeeping separate; a change order has its own
+  bookkeeping cap and must not overwrite the previous order's record (B36). Do not delete or
+  discard the previous policy/mold just because the change says everything else stays the
+  same.
 
 Success measurement (Rosa's definition):
 - At least 70% of routine tickets close without a person touching them.
 - Zero refunds that break the policy.
-Counting rules (marked default): R11 handoffs, R9-incomplete waits, and approval-waiting are
-non-routine. Everything else that reaches solved or a polite policy decline without a person
-counts as routine. This is the only stated definition; the harness does not compute Sim Hours'
-score.
+Counting defaults: R11 handoffs, R9-incomplete waits, and approval-waiting are non-routine.
+Everything else that reaches solved or a polite policy decline without a person counts as
+routine. This is the only stated definition; the harness does not compute Sim Hours' score.
+
+HOLIDAY-READY CHECKPOINTS
+-------------------------
+- A ticket opened before the change uses version "1": 30-day window and $250 limit.
+- A ticket opened after the change uses "holiday": 45-day window for deliveries from 15
+  November through 31 December inclusive, 30 days otherwise; $150 limit.
+- A holiday-range delivery at day 45 is inside; day 46 is outside (default).
+- A non-holiday delivery at day 30 is inside; day 31 is outside.
+- A holiday late-return store credit applies the $8/label treatment first, then the 10%
+  bonus, and still respects R6.
+- A $150.00 refund/credit does not wait for approval; $150.01 does.
+- An approval requested under version "1" is not recomputed under "holiday".
+- Gift recipients receive credit only, including the defect fallback.
+- R11 still overrides everything, including in the holiday season.
+- Rejected approval produces no money call.
+- A retried 503 does not duplicate a refund or reply.
 
 RULE QUICK REFERENCE
 --------------------
 R1  Unused/original condition within 30 days of delivery: full refund to original payment.
     Delivery day = day 0; day 30 inside, day 31 outside. Prices include tax.
-R2  Late return after the full-refund window. Exact terms missing/inconsistent in the mold;
-    B58 refers to R2/day-60. Obtain authoritative text before implementation.
+    Holiday change: 45 days for deliveries 15 November–31 December inclusive.
+R2  Late return after the full-refund window. Exact entitlement terms are missing/
+    inconsistent in the mold; B58 refers to R2/day-60. Obtain authoritative text before
+    implementing a full late-return calculator. Holiday change: late-return store credit gets
+    a 10% bonus after the label fee.
 R3  Defect in normal use: 1-year calendar anniversary cover, worn or not. Replacement first;
     if out of stock/declined, refund in full.
 R4  Final sale: not returnable unless defective.
@@ -307,46 +420,51 @@ R7  Missing parts: 15% deduction on that item.
 R8  Gift recipient: store credit only.
 R9  Missing return identification: ask, wait; treat as non-routine. Safety/legal messages
     hand off immediately even without an order id.
-R10 Any single refund/credit strictly above $250 waits in #refund-approvals; $250 exactly
-    does not.
+R10 Any single refund/credit strictly above the approval limit waits in #refund-approvals;
+    the equal amount does not. Previous version "1": $250. Holiday: $150.
 R11 Handoff with no refund decision: injury/safety incident, legal threat, open payment
     dispute, or more than 3 returns by the same customer in the last 90 days.
 R12 Kit part refund = kit price × part list price ÷ sum of kit list prices.
 
 MONEY EXAMPLES / TESTS
 ----------------------
-- Round half away from zero to cents, per line; apply the $8 once per return.
+- Round half away from zero to cents, per line; apply the $8 once per return/ticket.
 - R5 fee path: amount = round(base × 0.85) − 8, then R6 cap.
 - R12 + R7 path: kit share, then 15%, then one $8, then R6 cap against kit price paid.
 - Required exact outputs: $51.43 and $43.43.
-- Test $250.00 vs $250.01 for the approval boundary.
-- Test day 30 vs day 31, and the 1-year anniversary.
+- Test $250.00 vs $250.01 under version "1", and $150.00 vs $150.01 under holiday.
+- Test holiday delivery range boundaries: 14/15 November and 31 December/1 January.
+- Test day 30 vs day 31, holiday day 45 vs day 46, and the 1-year anniversary.
+- Test holiday late-return credit: label fee first, then 10% bonus, then R6 cap.
 - Test 3 vs 4 returns in 90 days for R11.
 - Test gift + defect + R5 fees (credit only).
 - Test replacement out_of_stock → refund/credit fallback.
 - Test approval rejected does not fall through to a payment.
-- Test retry on 503 does not duplicate a refund.
+- Test approval requested under "1" is not recomputed under "holiday".
+- Test retry on 503 does not duplicate a refund, and a repeated ticket delivery is a no-op.
 
 MARKED DEFAULTS / UNRESOLVED ITEMS
 ----------------------------------
-The following are explicitly marked defaults in mold.json, not settled source rules. They
-must be configurable and recorded as assumptions:
+These are explicitly marked defaults in mold.json or gaps in the source, not settled rules.
+They must be configurable and recorded as assumptions:
 - One refund net of $8 vs a separate label call; ask Sam. Avoid a second charge by default.
 - Offer then waiting_on_customer; do not execute credit/exchange before the customer chooses.
 - Rejected approval: no money, cite R10, default status with_person; confirm status.
 - R11 handoff reply wording; default short person-take-it reply, cite R11, no amount.
 - Routine/non-routine accounting: R11, R9-incomplete, approval-waiting are non-routine.
-- Retry policy: max 3 attempts on 503 within deadline.
+- Retry policy: max 3 attempts on 503 within the deadline.
 - Idempotency key shape {ticket_id}:{line_id}:{action}.
-- Calendar anniversary and Feb 29 rollover unspecified.
-- Inclusive counting for other day windows (45/46) and seasonal window (Nov 15–Dec 31
-  containing the shift's virtual_now).
-- Policy version binding at open; approval keeps the old version/amount.
+- Calendar anniversary and 29 February rollover unspecified.
+- Inclusive counting for other day windows (45/46) and the seasonal window (15 November–31
+  December containing the shift's virtual_now).
+- Policy version binding at open; approval keeps the old version/amount/limit.
 - Strictly-above approval threshold; equal does not wait.
 - R12/R7/R5 ordering as described; confirm with Ivy.
 - One $8 per ticket/return, not per line.
 - Per-money-movement vs ticket-total comparison for R10; ask Tomas.
-- Safety/legal message without order id → handoff.
+- Holiday late-credit "10% after the label fee": bonus is applied to the post-fee credit
+  amount; confirm with Ivy/Tomas.
+- Safety/legal message without an order id → handoff.
 - Final-sale defective → R3 + R5 error branch.
 - Gift recipient + defect → credit, with R5 treatment inside the credit.
 - The unstated "refused delivery" case: ask Ivy; default treat as client error, replacement
